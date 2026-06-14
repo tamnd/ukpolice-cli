@@ -1,0 +1,10 @@
+title       = "ukpolice"
+baseURL     = "https://ukpolice-cli.tamnd.com/"
+description = "A command line for ukpolice."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/ukpolice-cli"
