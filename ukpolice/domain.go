@@ -2,8 +2,8 @@ package ukpolice
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
+	"time"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -14,64 +14,85 @@ import (
 //
 //	import _ "github.com/tamnd/ukpolice-cli/ukpolice"
 //
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// ukpolice:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone ukpolice binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// The init below registers it; the host then dereferences ukpolice:// URIs by
+// routing to the operations Register installs. The same Domain also builds the
+// standalone ukpolice binary (see cli.NewApp), so the binary and a host share
+// one source of truth.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the ukpolice driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "ukpolice",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "ukpolice",
-			Short:  "A command line for ukpolice.",
-			Long: `A command line for ukpolice.
+			Short:  "A command line for the UK Police Data API.",
+			Long: `A command line for the UK Police Data API.
 
-ukpolice reads public ukpolice data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+ukpolice reads public UK crime data over plain HTTPS, shapes it into
+clean records, and prints output that pipes into the rest of your tools.
+No API key required — all data is from data.police.uk.`,
+			Site: "data.police.uk",
 			Repo: "https://github.com/tamnd/ukpolice-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `ukpolice page` and
-	// `ant get ukpolice://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// forces: list all UK police forces
+	kit.Handle(app, kit.OpMeta{
+		Name: "forces", Group: "read", List: true,
+		Summary:  "List all UK police forces",
+		URIType:  "force",
+	}, listForces)
 
-	// List op: members of a page, the home of `ukpolice links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// ukpolice://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// force: detail for one police force
+	kit.Handle(app, kit.OpMeta{
+		Name: "force", Group: "read", Single: true,
+		Summary:  "Get details about a police force",
+		URIType:  "force", Resolver: true,
+		Args: []kit.Arg{{Name: "force-id", Help: "police force ID (e.g. metropolitan)"}},
+	}, getForce)
+
+	// categories: list crime categories
+	kit.Handle(app, kit.OpMeta{
+		Name: "categories", Group: "read", List: true,
+		Summary: "List crime categories",
+		URIType: "category",
+	}, listCategories)
+
+	// crimes: street-level crimes near a location
+	kit.Handle(app, kit.OpMeta{
+		Name: "crimes", Group: "read", List: true,
+		Summary: "Get street-level crimes near a location",
+		URIType: "crime",
+		Args: []kit.Arg{
+			{Name: "lat", Help: "latitude (e.g. 51.5074)"},
+			{Name: "lng", Help: "longitude (e.g. -0.1278)"},
+		},
+	}, listCrimes)
+
+	// stops: stop-and-search records for a force
+	kit.Handle(app, kit.OpMeta{
+		Name: "stops", Group: "read", List: true,
+		Summary: "Get stop-and-search records for a police force",
+		URIType: "stop",
+		Args:    []kit.Arg{{Name: "force-id", Help: "police force ID (e.g. metropolitan)"}},
+	}, listStops)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +103,166 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClientWithConfig(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type forcesIn struct {
+	Limit  int     `kit:"flag,inherit" help:"max results (0 = all)"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type forceIn struct {
+	ForceID string  `kit:"arg" help:"police force ID"`
+	Client  *Client `kit:"inject"`
+}
+
+type categoriesIn struct {
+	Date   string  `kit:"flag" help:"month in YYYY-MM format (default: current month)"`
 	Client *Client `kit:"inject"`
+}
+
+type crimesIn struct {
+	Lat      string  `kit:"arg" help:"latitude"`
+	Lng      string  `kit:"arg" help:"longitude"`
+	Date     string  `kit:"flag" help:"month in YYYY-MM format (default: current month)"`
+	Category string  `kit:"flag" help:"crime category (default: all-crime)"`
+	Limit    int     `kit:"flag,inherit" help:"max results (0 = all)"`
+	Client   *Client `kit:"inject"`
+}
+
+type stopsIn struct {
+	ForceID string  `kit:"arg" help:"police force ID"`
+	Date    string  `kit:"flag" help:"month in YYYY-MM format (default: current month)"`
+	Limit   int     `kit:"flag,inherit" help:"max results (0 = all)"`
+	Client  *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listForces(ctx context.Context, in forcesIn, emit func(*Force) error) error {
+	forces, err := in.Client.Forces(ctx)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i, f := range forces {
+		if in.Limit > 0 && i >= in.Limit {
+			break
+		}
+		if err := emit(f); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full ukpolice.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized ukpolice reference: %q", input)
+func getForce(ctx context.Context, in forceIn, emit func(*ForceDetail) error) error {
+	d, err := in.Client.Force(ctx, in.ForceID)
+	if err != nil {
+		return mapErr(err)
 	}
-	return "page", id, nil
+	return emit(d)
+}
+
+func listCategories(ctx context.Context, in categoriesIn, emit func(*CrimeCategory) error) error {
+	date := in.Date
+	if date == "" {
+		date = currentMonth()
+	}
+	cats, err := in.Client.Categories(ctx, date)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, c := range cats {
+		if err := emit(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listCrimes(ctx context.Context, in crimesIn, emit func(*Crime) error) error {
+	date := in.Date
+	if date == "" {
+		date = currentMonth()
+	}
+	category := in.Category
+	if category == "" {
+		category = "all-crime"
+	}
+	crimes, err := in.Client.Crimes(ctx, in.Lat, in.Lng, date, category)
+	if err != nil {
+		return mapErr(err)
+	}
+	for i, c := range crimes {
+		if in.Limit > 0 && i >= in.Limit {
+			break
+		}
+		if err := emit(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listStops(ctx context.Context, in stopsIn, emit func(*StopSearch) error) error {
+	date := in.Date
+	if date == "" {
+		date = currentMonth()
+	}
+	records, err := in.Client.StopSearches(ctx, in.ForceID, date)
+	if err != nil {
+		return mapErr(err)
+	}
+	for i, s := range records {
+		if in.Limit > 0 && i >= in.Limit {
+			break
+		}
+		if err := emit(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Resolver: pure string functions for the URI driver ---
+
+// Classify turns any accepted input into the canonical (type, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	if input == "" {
+		return "", "", errs.Usage("empty ukpolice reference")
+	}
+	return "force", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "force":
+		return fmt.Sprintf("https://data.police.uk/api/forces/%s", id), nil
+	case "crime":
+		return fmt.Sprintf("https://data.police.uk/api/crimes/%s", id), nil
+	case "category":
+		return fmt.Sprintf("https://data.police.uk/api/crime-categories#%s", id), nil
+	case "stop":
+		return fmt.Sprintf("https://data.police.uk/api/stops-force?force=%s", id), nil
+	default:
 		return "", errs.Usage("ukpolice has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
+// currentMonth returns the current date as YYYY-MM.
+func currentMonth() string {
+	return time.Now().Format("2006-01")
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts a library error into the kit error kind that carries the
+// right exit code.
 func mapErr(err error) error {
 	return err
 }
